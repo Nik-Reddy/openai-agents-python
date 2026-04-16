@@ -1621,11 +1621,11 @@ async def run_single_turn_streamed(
         server_conversation_tracker.mark_input_as_sent(filtered.input)
         server_conversation_tracker.track_server_items(final_response)
 
-    single_step_result = await get_single_step_result_from_response(
+    single_step_result = await _get_step_result_with_behavior_retry(
         bindings=bindings,
         original_input=streamed_result.input,
         pre_step_items=streamed_result._model_input_items,
-        new_response=final_response,
+        first_response=final_response,
         output_schema=output_schema,
         all_tools=all_tools,
         handoffs=handoffs,
@@ -1636,6 +1636,13 @@ async def run_single_turn_streamed(
         server_manages_conversation=server_conversation_tracker is not None,
         event_queue=streamed_result._event_queue,
         before_side_effects=raise_if_input_guardrail_tripwire_known,
+        system_prompt=system_prompt,
+        model_input=filtered.input,
+        server_conversation_tracker=server_conversation_tracker,
+        prompt_config=prompt_config,
+        session=session,
+        session_items_to_rewind=session_items_to_rewind,
+        prompt_cache_key_resolver=prompt_cache_key_resolver,
     )
 
     items_to_filter = session_items_for_turn(single_step_result)
@@ -1679,6 +1686,120 @@ async def run_single_turn_streamed(
     filtered_result = _dc.replace(single_step_result, new_step_items=items_to_filter)
     stream_step_result_to_queue(filtered_result, streamed_result._event_queue)
     return single_step_result
+
+
+def _build_model_behavior_error_items(
+    response: ModelResponse,
+    error_message: str,
+) -> list[TResponseInputItem]:
+    """Build input items that inform the model about a ModelBehaviorError so it can self-correct.
+
+    For each function tool call in the failed response, we inject an error result so the model
+    knows the call was invalid. We also append a user-level hint describing the error.
+    """
+    items: list[TResponseInputItem] = []
+    for output in response.output:
+        if isinstance(output, ResponseFunctionToolCall):
+            call_id = getattr(output, "call_id", None)
+            if call_id:
+                items.append(
+                    {
+                        "type": "function_call_output",
+                        "call_id": call_id,
+                        "output": f"Error: {error_message}",
+                    }
+                )
+    # Always include a user-level hint so the model has context even for non-function-call errors.
+    items.append(
+        {
+            "role": "user",
+            "content": (
+                f"The previous response caused an error: {error_message}. "
+                "Please correct your response and try again."
+            ),
+        }
+    )
+    return items
+
+
+async def _get_step_result_with_behavior_retry(
+    *,
+    bindings: AgentBindings[TContext],
+    original_input: str | list[TResponseInputItem],
+    pre_step_items: list[RunItem],
+    first_response: ModelResponse,
+    output_schema: AgentOutputSchemaBase | None,
+    all_tools: list[Tool],
+    handoffs: list[Handoff],
+    hooks: RunHooks[TContext],
+    context_wrapper: RunContextWrapper[TContext],
+    run_config: RunConfig,
+    tool_use_tracker: AgentToolUseTracker,
+    server_manages_conversation: bool = False,
+    event_queue: asyncio.Queue | None = None,
+    before_side_effects: Callable[[], Awaitable[None]] | None = None,
+    system_prompt: str | None = None,
+    model_input: list[TResponseInputItem] | None = None,
+    server_conversation_tracker: OpenAIServerConversationTracker | None = None,
+    prompt_config: Any = None,
+    session: Session | None = None,
+    session_items_to_rewind: list[TResponseInputItem] | None = None,
+    prompt_cache_key_resolver: PromptCacheKeyResolver | None = None,
+) -> SingleStepResult:
+    """Try to process a model response, retrying on ModelBehaviorError if configured."""
+    max_retries = run_config.model_behavior_error_retries
+    attempt = 0
+    current_response = first_response
+    current_input = model_input
+
+    while True:
+        try:
+            return await get_single_step_result_from_response(
+                bindings=bindings,
+                original_input=original_input,
+                pre_step_items=pre_step_items,
+                new_response=current_response,
+                output_schema=output_schema,
+                all_tools=all_tools,
+                handoffs=handoffs,
+                hooks=hooks,
+                context_wrapper=context_wrapper,
+                run_config=run_config,
+                tool_use_tracker=tool_use_tracker,
+                server_manages_conversation=server_manages_conversation,
+                event_queue=event_queue,
+                before_side_effects=before_side_effects,
+            )
+        except ModelBehaviorError as exc:
+            if attempt >= max_retries or current_input is None:
+                raise
+            attempt += 1
+            logger.warning(
+                "ModelBehaviorError on streamed attempt %d/%d for agent %s, retrying",
+                attempt,
+                max_retries,
+                bindings.public_agent.name,
+            )
+            current_input = list(current_input) + _build_model_behavior_error_items(
+                current_response, str(exc)
+            )
+            current_response = await get_new_response(
+                bindings,
+                system_prompt,
+                current_input,
+                output_schema,
+                all_tools,
+                handoffs,
+                hooks,
+                context_wrapper,
+                run_config,
+                tool_use_tracker,
+                server_conversation_tracker,
+                prompt_config,
+                session=session,
+                session_items_to_rewind=session_items_to_rewind,
+                prompt_cache_key_resolver=prompt_cache_key_resolver,
+            )
 
 
 async def run_single_turn(
@@ -1735,38 +1856,58 @@ async def run_single_turn(
     else:
         input = _prepare_turn_input_items(original_input, generated_items, reasoning_item_id_policy)
 
-    new_response = await get_new_response(
-        bindings,
-        system_prompt,
-        input,
-        output_schema,
-        all_tools,
-        handoffs,
-        hooks,
-        context_wrapper,
-        run_config,
-        tool_use_tracker,
-        server_conversation_tracker,
-        prompt_config,
-        session=session,
-        session_items_to_rewind=session_items_to_rewind,
-        prompt_cache_key_resolver=prompt_cache_key_resolver,
-    )
+    max_retries = run_config.model_behavior_error_retries
+    attempt = 0
+    current_input = input
 
-    return await get_single_step_result_from_response(
-        bindings=bindings,
-        original_input=original_input,
-        pre_step_items=generated_items,
-        new_response=new_response,
-        output_schema=output_schema,
-        all_tools=all_tools,
-        handoffs=handoffs,
-        hooks=hooks,
-        context_wrapper=context_wrapper,
-        run_config=run_config,
-        tool_use_tracker=tool_use_tracker,
-        server_manages_conversation=server_conversation_tracker is not None,
-    )
+    while True:
+        new_response = await get_new_response(
+            bindings,
+            system_prompt,
+            current_input,
+            output_schema,
+            all_tools,
+            handoffs,
+            hooks,
+            context_wrapper,
+            run_config,
+            tool_use_tracker,
+            server_conversation_tracker,
+            prompt_config,
+            session=session,
+            session_items_to_rewind=session_items_to_rewind,
+            prompt_cache_key_resolver=prompt_cache_key_resolver,
+        )
+
+        try:
+            return await get_single_step_result_from_response(
+                bindings=bindings,
+                original_input=original_input,
+                pre_step_items=generated_items,
+                new_response=new_response,
+                output_schema=output_schema,
+                all_tools=all_tools,
+                handoffs=handoffs,
+                hooks=hooks,
+                context_wrapper=context_wrapper,
+                run_config=run_config,
+                tool_use_tracker=tool_use_tracker,
+                server_manages_conversation=server_conversation_tracker is not None,
+            )
+        except ModelBehaviorError as exc:
+            if attempt >= max_retries:
+                raise
+            attempt += 1
+            logger.warning(
+                "ModelBehaviorError on attempt %d/%d for agent %s, retrying",
+                attempt,
+                max_retries,
+                bindings.public_agent.name,
+            )
+            # Feed the error back to the model so it can self-correct.
+            current_input = list(current_input) + _build_model_behavior_error_items(
+                new_response, str(exc)
+            )
 
 
 async def get_new_response(

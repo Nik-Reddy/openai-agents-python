@@ -252,6 +252,12 @@ class RunConfig:
     - ``"omit"`` strips reasoning item IDs from model input built by the runner.
     """
 
+    model_behavior_error_retries: int = 0
+    """Number of times to retry the model call when a `ModelBehaviorError` is raised (e.g. the
+    model tries to call a tool that doesn't exist). On each retry the error message is fed back
+    to the model so it can self-correct. Defaults to 0 (no retries) for backward compatibility.
+    """
+
     sandbox: SandboxRunConfig | None = None
     """Optional sandbox runtime configuration for `SandboxAgent` execution."""
 
